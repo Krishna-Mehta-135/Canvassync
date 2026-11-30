@@ -43,6 +43,11 @@ export const errorHandler = (
     });
   }
 
+  const circuit = err as { code?: string; message?: string } | undefined;
+  if (circuit?.code === "DB_CIRCUIT_OPEN") {
+    return res.status(503).json({ success: false, message: circuit.message });
+  }
+
   // Unknown errors are logged and normalized to 500.
   console.error("Unhandled API error:", err);
 

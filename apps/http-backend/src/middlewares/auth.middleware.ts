@@ -14,6 +14,8 @@ export async function authenticate(
   res: Response,
   next: NextFunction,
 ) {
+  let decoded: ReturnType<typeof verifyToken>;
+
   try {
     const accessToken = req.cookies?.accessToken;
 
@@ -21,24 +23,11 @@ export async function authenticate(
       throw new ApiError(401, "Access token missing");
     }
 
-    const decoded = verifyToken(accessToken);
+    decoded = verifyToken(accessToken);
 
     if (decoded.type !== "access") {
       throw new ApiError(401, "Invalid token type");
     }
-
-    // Verify token version hasn't been revoked
-    const user = await prismaClient.user.findUnique({
-      where: { id: decoded.userId },
-      select: { tokenVersion: true },
-    });
-
-    if (!user || (user.tokenVersion ?? 0) !== decoded.tokenVersion) {
-      throw new ApiError(401, "Token has been revoked");
-    }
-
-    req.userId = decoded.userId;
-    next();
   } catch (error) {
     if (error instanceof ApiError) {
       return next(error);
@@ -46,4 +35,22 @@ export async function authenticate(
 
     return next(new ApiError(401, "Unauthorized"));
   }
+
+  try {
+    // Verify token version hasn't been revoked
+    const user = await prismaClient.user.findUnique({
+      where: { id: decoded.userId },
+      select: { tokenVersion: true },
+    });
+
+    if (!user || (user.tokenVersion ?? 0) !== decoded.tokenVersion) {
+      return next(new ApiError(401, "Token has been revoked"));
+    }
+  } catch (error) {
+    // A database failure is not an authentication failure.
+    return next(error);
+  }
+
+  req.userId = decoded.userId;
+  next();
 }
