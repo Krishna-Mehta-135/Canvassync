@@ -8,10 +8,14 @@
  * - same key + different body => 409 conflict
  * - concurrent duplicate requests => wait for first completion, then replay
  * - only non-5xx responses are cached and replayed
+ * - for signed-in users the entry is also shared through Redis, so other API
+ *   instances see it. Unauthenticated (auth) requests stay in process memory
+ *   so that credentials and session cookies are never written to Redis.
  */
 import crypto from "node:crypto";
-import { Request, RequestHandler, Response } from "express";
+import { NextFunction, Request, RequestHandler, Response } from "express";
 import { ApiError } from "../utils/ApiError";
+import { redisStore, SharedStore } from "./idempotency.store";
 
 type CachedResponse = {
   statusCode: number;
@@ -41,9 +45,83 @@ const IDEMPOTENCY_MAX_ENTRIES = Number(
   process.env.IDEMPOTENCY_MAX_ENTRIES ?? "2000",
 );
 
-// In-memory store is process-local by design. If you need cross-instance
-// idempotency guarantees, move this to Redis or a persistent shared store.
-const idempotencyStore = new Map<string, IdempotencyState>();
+// Limit on how long an unfinished claim blocks other instances.
+const SHARED_PENDING_MS = 60_000;
+const SHARED_WAIT_MS = 10_000;
+const SHARED_POLL_MS = 100;
+
+type SharedEntry = {
+  fingerprint: string;
+  response?: Omit<CachedResponse, "body"> & { body: unknown; base64?: boolean };
+};
+
+const CONFLICT = "Idempotency key already used with a different request body";
+
+function encodeEntry(response: CachedResponse) {
+  const base64 = Buffer.isBuffer(response.body);
+  const body = base64
+    ? (response.body as Buffer).toString("base64")
+    : response.body;
+  const entry: SharedEntry = {
+    fingerprint: response.fingerprint,
+    response: { ...response, body, base64 },
+  };
+  return JSON.stringify(entry);
+}
+
+function decodeResponse(
+  stored: NonNullable<SharedEntry["response"]>,
+): CachedResponse {
+  const { base64, ...response } = stored;
+  return base64
+    ? { ...response, body: Buffer.from(response.body as string, "base64") }
+    : response;
+}
+
+function warnShared(error: unknown) {
+  console.warn("[idempotency] shared store unavailable", {
+    error: error instanceof Error ? error.message : error,
+  });
+}
+
+/**
+ * Claims the key for this instance. Returns the other instance's response if
+ * it already has one, or null when this request should run.
+ */
+async function claimShared(
+  store: SharedStore,
+  key: string,
+  fingerprint: string,
+): Promise<CachedResponse | null> {
+  const deadline = Date.now() + SHARED_WAIT_MS;
+
+  while (true) {
+    let raw: string | null;
+    try {
+      const claimed = await store.setIfAbsent(
+        key,
+        JSON.stringify({ fingerprint }),
+        SHARED_PENDING_MS,
+      );
+      if (claimed) return null;
+      raw = await store.get(key);
+    } catch (error) {
+      warnShared(error);
+      return null;
+    }
+
+    if (raw) {
+      const entry = JSON.parse(raw) as SharedEntry;
+      if (entry.fingerprint !== fingerprint) throw new ApiError(409, CONFLICT);
+      if (entry.response) return decodeResponse(entry.response);
+    }
+
+    if (Date.now() >= deadline) {
+      throw new ApiError(409, "A request with this key is still in progress");
+    }
+    await new Promise((resolve) => setTimeout(resolve, SHARED_POLL_MS));
+  }
+}
 
 /**
  * Deterministic JSON stringify so semantically equivalent payloads always hash
@@ -105,7 +183,10 @@ function getActorScope(req: Request) {
 /**
  * Removes expired cache entries and bounds map size to avoid unbounded memory.
  */
-function pruneExpiredEntries(now: number) {
+function pruneExpiredEntries(
+  idempotencyStore: Map<string, IdempotencyState>,
+  now: number,
+) {
   for (const [key, state] of idempotencyStore.entries()) {
     if (state.cached && state.cached.expiresAt <= now) {
       idempotencyStore.delete(key);
@@ -191,7 +272,13 @@ function replayCachedResponse(res: Response, cached: CachedResponse) {
   return res.send(cached.body);
 }
 
-export const idempotencyMiddleware: RequestHandler = async (req, res, next) => {
+const handleRequest = async (
+  idempotencyStore: Map<string, IdempotencyState>,
+  sharedStore: SharedStore,
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) => {
   // Idempotency is relevant only for mutating methods.
   if (
     req.method !== "POST" &&
@@ -213,7 +300,7 @@ export const idempotencyMiddleware: RequestHandler = async (req, res, next) => {
   const fingerprint = hashRequestBody(req.body);
   const storeKey = `${req.method}:${req.baseUrl || ""}:${req.path}:${getActorScope(req)}:${idempotencyKey}`;
   const now = Date.now();
-  pruneExpiredEntries(now);
+  pruneExpiredEntries(idempotencyStore, now);
 
   const existingState = idempotencyStore.get(storeKey);
   if (existingState?.cached) {
@@ -259,6 +346,28 @@ export const idempotencyMiddleware: RequestHandler = async (req, res, next) => {
       reject: rejectPending,
     },
   });
+
+  const shared = req.userId ? sharedStore : null;
+  if (shared) {
+    let remote: CachedResponse | null;
+    try {
+      remote = await claimShared(shared, storeKey, fingerprint);
+    } catch (error) {
+      idempotencyStore.delete(storeKey);
+      rejectPending(error);
+      throw error;
+    }
+
+    if (remote) {
+      idempotencyStore.set(storeKey, { cached: remote });
+      resolvePending(remote);
+      return replayCachedResponse(res, remote);
+    }
+  }
+
+  const releaseShared = () => {
+    shared?.delete(storeKey).catch(warnShared);
+  };
 
   let capturedBody: unknown;
   let capturedBodyKind: CachedResponse["bodyKind"] = "send";
@@ -307,6 +416,7 @@ export const idempotencyMiddleware: RequestHandler = async (req, res, next) => {
     if (!isReplayableStatus(statusCode)) {
       // Do not cache server-failure responses.
       idempotencyStore.delete(storeKey);
+      releaseShared();
       rejectPending(
         new ApiError(statusCode, "Non-replayable idempotency response"),
       );
@@ -323,6 +433,9 @@ export const idempotencyMiddleware: RequestHandler = async (req, res, next) => {
     };
 
     idempotencyStore.set(storeKey, { cached: cachedResponse });
+    shared
+      ?.set(storeKey, encodeEntry(cachedResponse), IDEMPOTENCY_WINDOW_MS)
+      .catch(warnShared);
     resolvePending(cachedResponse);
   };
 
@@ -334,6 +447,7 @@ export const idempotencyMiddleware: RequestHandler = async (req, res, next) => {
     // Ensure waiting duplicates are unblocked and key can be reused later.
     captured = true;
     idempotencyStore.delete(storeKey);
+    releaseShared();
     rejectPending(error);
   };
 
@@ -354,3 +468,15 @@ export const idempotencyMiddleware: RequestHandler = async (req, res, next) => {
     throw error;
   }
 };
+
+export function createIdempotencyMiddleware(
+  sharedStore: SharedStore,
+): RequestHandler {
+  const localStore = new Map<string, IdempotencyState>();
+  return async (req, res, next) => {
+    await handleRequest(localStore, sharedStore, req, res, next);
+  };
+}
+
+export const idempotencyMiddleware: RequestHandler =
+  createIdempotencyMiddleware(redisStore);
